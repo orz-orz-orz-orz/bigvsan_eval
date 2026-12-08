@@ -9,14 +9,15 @@ import os
 import pysptk
 import pyworld
 import torch
+from torch.nn.modules.loss import _WeightedLoss
 import torchaudio as ta
 
 
 from pathlib import Path
 
-#from cargan.evaluate.objective.metrics import Pitch
-#from cargan.preprocess.pitch import from_audio
-#from fastdtw import fastdtw
+# from cargan.evaluate.objective.metrics import Pitch
+# from cargan.preprocess.pitch import from_audio
+# from fastdtw import fastdtw
 from pesq import pesq
 from scipy.io.wavfile import read
 from scipy.spatial.distance import euclidean
@@ -24,7 +25,6 @@ from tqdm import tqdm
 
 SR_TARGET = 24000
 MAX_WAV_VALUE = 32768.0
-
 
 
 class Harvest:
@@ -37,8 +37,13 @@ class Harvest:
     def __call__(self, x):
         # convert to numpy
         x = x.double().numpy()
-        f0, _ = pyworld.harvest(x, fs=self.fs, f0_floor=self.f0_floor, f0_ceil=self.f0_ceil, 
-                                frame_period=self.frame_period)
+        f0, _ = pyworld.harvest(
+            x,
+            fs=self.fs,
+            f0_floor=self.f0_floor,
+            f0_ceil=self.f0_ceil,
+            frame_period=self.frame_period,
+        )
         # convert to f32
         f0 = f0.astype(np.float32)
 
@@ -47,39 +52,30 @@ class Harvest:
 
 
 class ScalarMetric:
+    """
+    Calculate the mean and variance by Welford's Algorithm.
+    """
+
     def __init__(self):
-        self.num_samples = 0
-        self.sum = 0.0
+        self.mean = 0.0
+        self.population = 0
+        self.sum_of_squares = 0.0
 
     def update(self, sample):
-        assert(isinstance(sample, (float, int)))
+        assert isinstance(sample, (float, int))
+        self.population += 1
+        old_mean = self.mean
+        self.mean += (sample - self.mean) / self.population
+        self.sum_of_squares += (sample - old_mean) * (sample - self.mean)
 
-        self.sum += sample 
-        self.num_samples += 1
-    
     @property
     def average(self):
-        return self.sum / self.num_samples
+        return self.mean
 
-
-
-class MCDMetric:
-    def __init__(self):
-        self.num_frames = 0
-        self.sum_of_dists = 0
-
-    def update(self, ori, syn):
-        assert(ori.shape[0] == syn.shape[0])
-
-        dist = (ori - syn).pow(2).sum(dim=-1).sqrt().sum().item()
-        self.sum_of_dists += dist 
-        self.num_frames += ori.shape[0]
-    
     @property
-    def mcd(self):
-        return 10.0 / math.log(10.0) * math.sqrt(2.0) * self.sum_of_dists / self.num_frames
+    def std(self):
+        return math.sqrt(self.sum_of_squares / (self.population - 1)) ** 0.5
 
-        # 'MCD': 10.0 / np.log(10.0) * np.sqrt(2.0) * float(s) / float(frames_tot),
 
 class PitchMetric:
     def __init__(self, log=True):
@@ -87,15 +83,16 @@ class PitchMetric:
         self.fp = 0
         self.tn = 0
         self.fn = 0
-        self.sse = 0.0
+        self.population = 0
+        self.mean = 0.0
+        self.sum_of_squares = 0.0
         self.log = log
 
-    
     def update(self, ref_f0, syn_f0):
         # check length
         if ref_f0.shape[0] != syn_f0.shape[0]:
-            raise ValueError(f"wrong length")
-        
+            raise ValueError("wrong length")
+
         # get voiced frame
         ref_v_mask = ref_f0 > 0
         syn_v_mask = syn_f0 > 0
@@ -107,37 +104,52 @@ class PitchMetric:
         self.fn += (ref_v_mask & ~syn_v_mask).sum().item()
 
         # select the true positive and calculate the sse
-        tp_mask = (ref_v_mask & syn_v_mask)
+        tp_mask = ref_v_mask & syn_v_mask
         ref_f0 = ref_f0[tp_mask]
         syn_f0 = syn_f0[tp_mask]
 
         if self.log:
-            self.sse += ( ref_f0.log() - syn_f0.log() ).pow(2).sum().item()
+            rmse = math.sqrt((ref_f0.log() - syn_f0.log()).pow(2).mean().item())
         else:
-            self.sse += ( ref_f0 - syn_f0 ).pow(2).sum().item()
-    
+            rmse = math.sqrt((ref_f0 - syn_f0).pow(2).mean().item())
+
+        # update the population
+        self.population += 1
+        old_mean = self.mean
+        self.mean += (rmse - self.mean) / self.population
+        self.sum_of_squares += (rmse - old_mean) * (rmse - self.mean)
+
     @property
-    def rmse(self):
-        return math.sqrt(self.sse / self.tp)
+    def average(self):
+        return self.mean
+
+    @property
+    def std(self):
+        return math.sqrt(self.sum_of_squares / (self.population - 1))
 
     @property
     def f1_score(self):
         p = self.precision
         r = self.recall
-        return 2 * (p * r) / (p + r) 
+        return 2 * (p * r) / (p + r)
 
     @property
     def precision(self):
-        return self.tp/(self.tp + self.fp)
+        return self.tp / (self.tp + self.fp)
 
     @property
     def recall(self):
-        return self.tp/(self.tp + self.fn)
+        return self.tp / (self.tp + self.fn)
 
     @property
     def accuracy(self):
-        return (self.tp + self.tn)/(self.tp + self.tn + self.fp + self.fn)
+        return (self.tp + self.tn) / (self.tp + self.tn + self.fp + self.fn)
 
+
+def mel_cepstral_distortion(ori, syn):
+    alpha = 10.0 * math.sqrt(2.0) / math.log(10.0)
+    mcd = alpha * (ori - syn).pow(2).sum(dim=-1).sqrt().mean().item()
+    return mcd
 
 
 def load_wav(full_path):
@@ -145,14 +157,14 @@ def load_wav(full_path):
 
     if sampling_rate != SR_TARGET:
         raise IOError(
-            f'Sampling rate of the file {full_path} is {sampling_rate} Hz, but the model requires {SR_TARGET} Hz'
+            f"Sampling rate of the file {full_path} is {sampling_rate} Hz, but the model requires {SR_TARGET} Hz"
         )
 
-    #audio = audio / MAX_WAV_VALUE
+    # audio = audio / MAX_WAV_VALUE
 
-    #audio = torch.FloatTensor(audio)
-    #audio = audio.unsqueeze(0)
-    
+    # audio = torch.FloatTensor(audio)
+    # audio = audio.unsqueeze(0)
+
     wav = wav[0]
 
     return wav
@@ -160,14 +172,18 @@ def load_wav(full_path):
 
 def readmgc(x):
     is_tensor = torch.is_tensor(x)
-    
+
     if is_tensor:
         x = x.numpy()
 
     frame_length = 1024
     hop_length = 256
     # Windowing
-    frames = librosa.util.frame(x, frame_length=frame_length, hop_length=hop_length).astype(np.float64).T
+    frames = (
+        librosa.util.frame(x, frame_length=frame_length, hop_length=hop_length)
+        .astype(np.float64)
+        .T
+    )
     frames += np.random.randn(*frames.shape) * 0.001
 
     frames *= pysptk.blackman(frame_length)
@@ -180,88 +196,88 @@ def readmgc(x):
 
     mgc = pysptk.mgcep(frames, order, alpha, gamma)
     mgc = mgc.reshape(-1, order + 1)
-    
+
     if is_tensor:
         mgc = torch.from_numpy(mgc)
 
     return mgc
+
 
 def world_analysis(x):
     is_tensor = torch.is_tensor(x)
     if is_tensor:
         x = x.double().numpy()
 
-    f0, timeline = pyworld.harvest(x, fs=24000, f0_floor=50, f0_ceil=1000, frame_period=5)
+    f0, timeline = pyworld.harvest(
+        x, fs=24000, f0_floor=50, f0_ceil=1000, frame_period=5
+    )
     sp = pyworld.cheaptrick(x, f0, timeline, 24000, fft_size=1024)
     mgc = pysptk.sp2mc(sp, order=25, alpha=0.466)
 
     if is_tensor:
         f0 = torch.from_numpy(f0)
         mgc = torch.from_numpy(mgc)
-    
-    return f0, mgc 
+
+    return f0, mgc
 
 
 def trim(*tensors):
     min_len = min([x.shape[0] for x in tensors])
-    
-    return [ x[:min_len] for x in tensors ]
 
+    return [x[:min_len] for x in tensors]
 
 
 def evaluate_new(wav_dir, keys=[0.0]):
-    # 個別指標 
+    # 個別指標
     # - STFT: 原本的音檔 和 原音高的音檔
     # - MGC:  原本的音檔  和 原音高的音檔
     # - PESQ:  原本的音檔 和 原音高的音檔
-    # - F0[+/-]\d: 原本的音檔和 音高 ±n 的音檔 
+    # - F0[+/-]\d: 原本的音檔和 音高 ±n 的音檔
     # - UV[+/-]\d
-    
+
     # 找目標音檔和對應的 semi-tones
 
     files = list(wav_dir.glob("**/*_ori.wav"))
 
     # 參數抽取函數
-    
+
     resampler_16k = ta.transforms.Resample(SR_TARGET, 16000)
-    #resampler_22k = ta.transforms.Resample(SR_TARGET, 22050)
-    #harvest = Harvest(SR_TARGET, hop_size=120, f0_min=60, f0_max=1000)
+    # resampler_22k = ta.transforms.Resample(SR_TARGET, 22050)
+    # harvest = Harvest(SR_TARGET, hop_size=120, f0_min=60, f0_max=1000)
     loss_mrstft = auraloss.freq.MultiResolutionSTFTLoss()
-    
+
     # 統計的指標
     stft_metric = ScalarMetric()
-    mcd_metrics = { key: MCDMetric() for key in keys }
+    mcd_metrics = {key: ScalarMetric() for key in keys}
     pesq_metric = ScalarMetric()
-    pitch_metrics = { key: PitchMetric(log=True) for key in keys }
-    
+    pitch_metrics = {key: PitchMetric(log=True) for key in keys}
+
     # 檢查檔案
     for ori_path in files:
         for key in keys:
-            factor = 2**(key/12)
+            factor = 2 ** (key / 12)
             filename = ori_path.stem.replace("_ori", f"_{factor:.2f}") + ".wav"
-            syn_path = ori_path.parent/filename
+            syn_path = ori_path.parent / filename
             if not syn_path.exists():
                 raise FileNotFoundError(str(syn_path))
 
-
-
     with torch.inference_mode():
-        iterator = tqdm(files, dynamic_ncols=True, desc=f'Evaluating {wav_dir}')
+        iterator = tqdm(files, dynamic_ncols=True, desc=f"Evaluating {wav_dir}")
         # 先抽取原音檔
         for ori_path in iterator:
             # 讀取 wav
             x = load_wav(ori_path)
-            #f0_x = harvest(x)
+            # f0_x = harvest(x)
             f0_x, mgc_x = world_analysis(x)
 
             for key in keys:
-                factor = 2**(key/12)
+                factor = 2 ** (key / 12)
                 filename = ori_path.stem.replace("_ori", f"_{factor:.2f}") + ".wav"
                 syn_path = ori_path.parent / filename
-                
+
                 # 讀取合成的音檔
                 y = load_wav(syn_path)
-                #f0_y = harvest(y)
+                # f0_y = harvest(y)
                 f0_y, mgc_y = world_analysis(y)
 
                 # 確保長度相同
@@ -269,7 +285,7 @@ def evaluate_new(wav_dir, keys=[0.0]):
                 _mgc_x, _mgc_y = trim(mgc_x, mgc_y)
 
                 pitch_metrics[key].update(_f0_x * factor, _f0_y)
-                mcd_metrics[key].update(_mgc_x, _mgc_y)
+                mcd_metrics[key].update(mel_cepstral_distortion(_mgc_x, _mgc_y))
 
                 if key == 0:
                     # MRSTFT calculation
@@ -282,49 +298,48 @@ def evaluate_new(wav_dir, keys=[0.0]):
                     y_16k = resampler_16k(y)
                     x_16k_i16 = (x_16k * MAX_WAV_VALUE).clamp(-32768, 32767).short()
                     y_16k_i16 = (y_16k * MAX_WAV_VALUE).clamp(-32768, 32767).short()
-                    
+
                     _x, _y = trim(x_16k_i16, y_16k_i16)
-                    
+
                     try:
-                        loss = pesq(16000, _x.numpy(), _y.numpy(), 'wb')
+                        loss = pesq(16000, _x.numpy(), _y.numpy(), "wb")
                         pesq_metric.update(loss)
                     except Exception as err:
                         print(f"pesq error @ {syn_path}")
 
                     # MCD calculation
-                    #x_22k = resampler_22k(x)
-                    #y_22k = resampler_22k(y)
-                    #x_22k_f64 = (x_22k * MAX_WAV_VALUE).double()
-                    #y_22k_f64 = (y_22k * MAX_WAV_VALUE).double()
-                    
-                    #_x, _y = trim(x_22k_f64, y_22k_f64)
+                    # x_22k = resampler_22k(x)
+                    # y_22k = resampler_22k(y)
+                    # x_22k_f64 = (x_22k * MAX_WAV_VALUE).double()
+                    # y_22k_f64 = (y_22k * MAX_WAV_VALUE).double()
 
-                    #x_mgc = readmgc(_x)
-                    #y_mgc = readmgc(_y)
-                    
-                    #mcd_metric.update(x_mgc, y_mgc)
+                    # _x, _y = trim(x_22k_f64, y_22k_f64)
+
+                    # x_mgc = readmgc(_x)
+                    # y_mgc = readmgc(_y)
+
+                    # mcd_metric.update(x_mgc, y_mgc)
 
     result = {
-        'STFT': stft_metric.average, 
-        'MCD': {
-            f"{key:+.2f}":  mcd_metrics[key].mcd
+        "STFT": {"mean": stft_metric.average, "std": stft_metric.std},
+        "MCD": {
+            f"{key:+.2f}": {
+                "mean": mcd_metrics[key].average,
+                "std": mcd_metrics[key].std,
+            }
             for key in keys
         },
-        'PESQ': pesq_metric.average,
-        'RMSE(LF0)': {
-            f"{key:+.2f}": pitch_metrics[key].rmse  
-            for key in keys 
-        },
-        'F1Score(UV)': {
-            f"{key:+.2f}": pitch_metrics[key].f1_score
+        "PESQ": {"mean": pesq_metric.average, "std": pesq_metric.std},
+        "RMSE(LF0)": {
+            f"{key:+.2f}": {
+                "mean": pitch_metrics[key].average,
+                "std": pitch_metrics[key].std,
+            }
             for key in keys
         },
-        'Accuracy(UV)': {
-            f"{key:+.2f}": pitch_metrics[key].accuracy
-            for key in keys
-        }
+        "F1Score(UV)": {f"{key:+.2f}": pitch_metrics[key].f1_score for key in keys},
+        "Accuracy(UV)": {f"{key:+.2f}": pitch_metrics[key].accuracy for key in keys},
     }
-
 
     return result
 
@@ -332,11 +347,14 @@ def evaluate_new(wav_dir, keys=[0.0]):
 # 下面的要改成單一的資料夾
 # 找出下面所有 _ori.wav, 和對應的目標
 
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('dirs', nargs='+', type=Path, help="輸入的資料夾。")
-    parser.add_argument('--keys', nargs='+', type=float, required=True, help="輸入多個浮點數值")
-    parser.add_argument('--output_file', default=None)
+    parser.add_argument("dirs", nargs="+", type=Path, help="輸入的資料夾。")
+    parser.add_argument(
+        "--keys", nargs="+", type=float, required=True, help="輸入多個浮點數值"
+    )
+    parser.add_argument("--output_file", default=None)
 
     args = parser.parse_args()
     keys = list(set(args.keys))
@@ -347,14 +365,14 @@ def main():
         result = evaluate_new(wav_dir, args.keys)
         results[str(wav_dir)] = result
         print(f"finish {wav_dir}\nresult:\n{result}")
-    
+
     print(results)
 
     if args.output_file:
         # Write results
-        with open(args.output_file, 'w') as file:
+        with open(args.output_file, "w") as file:
             json.dump(results, fp=file, ensure_ascii=False, indent=2)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
