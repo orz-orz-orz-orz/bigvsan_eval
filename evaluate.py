@@ -74,7 +74,7 @@ class ScalarMetric:
 
     @property
     def std(self):
-        return math.sqrt(self.sum_of_squares / (self.population - 1)) ** 0.5
+        return math.sqrt(self.sum_of_squares / (self.population - 1))
 
 
 class PitchMetric:
