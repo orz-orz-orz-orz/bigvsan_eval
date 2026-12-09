@@ -79,14 +79,13 @@ class ScalarMetric:
 
 class PitchMetric:
     def __init__(self, log=True):
-        self.tp = 0
-        self.fp = 0
-        self.tn = 0
-        self.fn = 0
-        self.population = 0
-        self.mean = 0.0
-        self.sum_of_squares = 0.0
-        self.log = log
+        self._accuracy = ScalarMetric()
+        self._precision = ScalarMetric()
+        self._recall = ScalarMetric()
+        self._f1_score = ScalarMetric()
+
+        self._rmse = ScalarMetric()
+        self._log = log
 
     def update(self, ref_f0, syn_f0):
         # check length
@@ -98,52 +97,64 @@ class PitchMetric:
         syn_v_mask = syn_f0 > 0
 
         # calculate the tp, fp, tn, fn
-        self.tp += (ref_v_mask & syn_v_mask).sum().item()
-        self.fp += (~ref_v_mask & syn_v_mask).sum().item()
-        self.tn += (~ref_v_mask & ~syn_v_mask).sum().item()
-        self.fn += (ref_v_mask & ~syn_v_mask).sum().item()
+        tp = (ref_v_mask & syn_v_mask).sum().item()
+        fp = (~ref_v_mask & syn_v_mask).sum().item()
+        tn = (~ref_v_mask & ~syn_v_mask).sum().item()
+        fn = (ref_v_mask & ~syn_v_mask).sum().item()
+
+        # calculate the accuracy
+        accuracy = safe_div(tp + tn, tp + tn + fp + fn, default=None)
+        precision = safe_div(tp, tp + fp, default=None)
+        recall = safe_div(tp, tp + fn, default=None)
+        f1_score = safe_div(2 * tp, 2 * tp + fp + fn, default=None)
+
+        if accuracy:
+            self._accuracy.update(accuracy)
+        if precision:
+            self._precision.update(precision)
+        if recall:
+            self._recall.update(recall)
+        if f1_score:
+            self._f1_score.update(f1_score)
 
         # select the true positive and calculate the sse
         tp_mask = ref_v_mask & syn_v_mask
         ref_f0 = ref_f0[tp_mask]
         syn_f0 = syn_f0[tp_mask]
 
-        if self.log:
+        if self._log:
             rmse = math.sqrt((ref_f0.log() - syn_f0.log()).pow(2).mean().item())
         else:
             rmse = math.sqrt((ref_f0 - syn_f0).pow(2).mean().item())
 
         # update the population
-        self.population += 1
-        old_mean = self.mean
-        self.mean += (rmse - self.mean) / self.population
-        self.sum_of_squares += (rmse - old_mean) * (rmse - self.mean)
+        self._rmse.update(rmse)
 
     @property
-    def average(self):
-        return self.mean
-
-    @property
-    def std(self):
-        return math.sqrt(self.sum_of_squares / (self.population - 1))
-
-    @property
-    def f1_score(self):
-        p = self.precision
-        r = self.recall
-        return 2 * (p * r) / (p + r)
-
-    @property
-    def precision(self):
-        return self.tp / (self.tp + self.fp)
-
-    @property
-    def recall(self):
-        return self.tp / (self.tp + self.fn)
+    def rmse(self):
+        return {"mean": self._rmse.average, "std": self._rmse.std}
 
     @property
     def accuracy(self):
-        return (self.tp + self.tn) / (self.tp + self.tn + self.fp + self.fn)
+        return {"mean": self._accuracy.average, "std": self._accuracy.std}
+
+    @property
+    def precision(self):
+        return {"mean": self._precision.average, "std": self._precision.std}
+
+    @property
+    def recall(self):
+        return {"mean": self._recall.average, "std": self._recall.std}
+
+    @property
+    def f1_score(self):
+        return {"mean": self._f1_score.average, "std": self._f1_score.std}
+
+
+def safe_div(a, b, default=None):
+    if b == 0:
+        return default
+    return a / b
 
 
 def mel_cepstral_distortion(ori, syn):
@@ -330,13 +341,7 @@ def evaluate_new(wav_dir, keys=[0.0]):
             for key in keys
         },
         "PESQ": {"mean": pesq_metric.average, "std": pesq_metric.std},
-        "RMSE(LF0)": {
-            f"{key:+.2f}": {
-                "mean": pitch_metrics[key].average,
-                "std": pitch_metrics[key].std,
-            }
-            for key in keys
-        },
+        "RMSE(LF0)": {f"{key:+.2f}": pitch_metrics[key].rmse for key in keys},
         "F1Score(UV)": {f"{key:+.2f}": pitch_metrics[key].f1_score for key in keys},
         "Accuracy(UV)": {f"{key:+.2f}": pitch_metrics[key].accuracy for key in keys},
     }
