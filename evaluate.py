@@ -23,8 +23,18 @@ from scipy.io.wavfile import read
 from scipy.spatial.distance import euclidean
 from tqdm import tqdm
 
+try:
+    import utmosv2
+except ImportError:
+    utmosv2 = None
+
+try:
+    from speechmos import dnsmos
+except ImportError:
+    dnsmos = None
+
 SR_TARGET = 24000
-MAX_WAV_VALUE = 32768.0
+MAX_WAV_VALUE = 32767.0
 
 
 class Harvest:
@@ -238,7 +248,7 @@ def trim(*tensors):
     return [x[:min_len] for x in tensors]
 
 
-def evaluate_new(wav_dir, keys=[0.0]):
+def evaluate_new(wav_dir, keys=[0.0], utmos_model=None, dnsmos_enabled=True):
     # 個別指標
     # - STFT: 原本的音檔 和 原音高的音檔
     # - MGC:  原本的音檔  和 原音高的音檔
@@ -262,6 +272,10 @@ def evaluate_new(wav_dir, keys=[0.0]):
     mcd_metrics = {key: ScalarMetric() for key in keys}
     pesq_metric = ScalarMetric()
     pitch_metrics = {key: PitchMetric(log=True) for key in keys}
+    utmos_metric = ScalarMetric()
+    dnsmos_metrics = {
+        name: ScalarMetric() for name in ("ovrl_mos", "sig_mos", "bak_mos", "p808_mos")
+    }
 
     # 檢查檔案
     for ori_path in files:
@@ -305,10 +319,10 @@ def evaluate_new(wav_dir, keys=[0.0]):
                     stft_metric.update(loss)
 
                     # PESQ
-                    x_16k = resampler_16k(x)
-                    y_16k = resampler_16k(y)
-                    x_16k_i16 = (x_16k * MAX_WAV_VALUE).clamp(-32768, 32767).short()
-                    y_16k_i16 = (y_16k * MAX_WAV_VALUE).clamp(-32768, 32767).short()
+                    x_16k = resampler_16k(x).clamp(-1.0, 1.0)
+                    y_16k = resampler_16k(y).clamp(-1.0, 1.0)
+                    x_16k_i16 = (x_16k * MAX_WAV_VALUE).short()
+                    y_16k_i16 = (y_16k * MAX_WAV_VALUE).short()
 
                     _x, _y = trim(x_16k_i16, y_16k_i16)
 
@@ -317,6 +331,29 @@ def evaluate_new(wav_dir, keys=[0.0]):
                         pesq_metric.update(loss)
                     except Exception as err:
                         print(f"pesq error @ {syn_path}")
+
+                    # Non-intrusive TTS naturalness metrics use synthesized audio only.
+                    if utmos_model is not None:
+                        # UTMOSv2 accepts a waveform directly; its API expects 16 kHz audio.
+                        prediction = utmos_model.predict(
+                            data=y_16k, sr=16000, verbose=False
+                        )
+                        if torch.is_tensor(prediction):
+                            score = prediction.reshape(-1)[0].item()
+                        else:
+                            score = np.asarray(prediction).reshape(-1)[0]
+                        utmos_metric.update(float(score))
+
+                    if dnsmos_enabled:
+                        # DNSMOS expects mono 16 kHz audio; score the synthesized clip.
+                        with no_print():
+                            prediction = dnsmos.run(
+                                y_16k.cpu().numpy(), sr=16000, return_df=False
+                            )
+                        if isinstance(prediction, list):
+                            prediction = prediction[0]
+                        for name in dnsmos_metrics:
+                            dnsmos_metrics[name].update(float(prediction[name]))
 
                     # MCD calculation
                     # x_22k = resampler_22k(x)
@@ -344,6 +381,11 @@ def evaluate_new(wav_dir, keys=[0.0]):
         "RMSE(LF0)": {f"{key:+.2f}": pitch_metrics[key].rmse for key in keys},
         "F1Score(UV)": {f"{key:+.2f}": pitch_metrics[key].f1_score for key in keys},
         "Accuracy(UV)": {f"{key:+.2f}": pitch_metrics[key].accuracy for key in keys},
+        "UTMOSv2": {"mean": utmos_metric.average, "std": utmos_metric.std},
+        "DNSMOS": {
+            name: {"mean": metric.average, "std": metric.std}
+            for name, metric in dnsmos_metrics.items()
+        },
     }
 
     return result
@@ -360,14 +402,30 @@ def main():
         "--keys", nargs="+", type=float, required=True, help="輸入多個浮點數值"
     )
     parser.add_argument("--output_file", default=None)
+    parser.add_argument(
+        "--disable_dnsmos", action="store_true", help="Skip DNSMOS scoring"
+    )
+    parser.add_argument(
+        "--disable_utmosv2", action="store_true", help="Skip UTMOSv2 scoring"
+    )
 
     args = parser.parse_args()
     keys = list(set(args.keys))
 
     results = {}
 
+    utmos_model = None
+    if not args.disable_utmosv2:
+        if utmosv2 is None:
+            parser.error(
+                "UTMOSv2 is required; install the dependencies or pass --disable_utmosv2"
+            )
+        utmos_model = utmosv2.create_model()
+    if not args.disable_dnsmos and dnsmos is None:
+        parser.error("DNSMOS is required; install speechmos or pass --disable_dnsmos")
+
     for wav_dir in set(args.dirs):
-        result = evaluate_new(wav_dir, args.keys)
+        result = evaluate_new(wav_dir, args.keys, utmos_model, not args.disable_dnsmos)
         results[str(wav_dir)] = result
         print(f"finish {wav_dir}\nresult:\n{result}")
 
